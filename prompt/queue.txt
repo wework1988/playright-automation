@@ -1,0 +1,13 @@
+# One story per line.
+# Relative paths are resolved from this prompt/ folder.
+#
+# Use alias when image/download folder name differs from prompt filename:
+#   folder-name=prompt-file.txt
+#
+# Examples:
+# promts-ajit-dowal-1-125.txt
+# test1=promt-test1.txt
+
+
+
+pager.txt

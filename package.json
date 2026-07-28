@@ -1,0 +1,17 @@
+{
+  "name": "playright-automation",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "run:digen": "node run-digen.js",
+    "run:digen:missing": "node run-digen-missing.js",
+    "run:digen:auto": "node run-digen-auto-profile.js",
+    "run:queue": "node run-queue.js",
+    "gen:image": "node image-generation/generate-image.js",
+    "gen:image:gemini": "PROVIDER=gemini node image-generation/generate-image.js"
+  },
+  "dependencies": {
+    "playwright": "^1.54.2"
+  }
+}
