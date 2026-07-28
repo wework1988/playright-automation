@@ -1942,6 +1942,21 @@ async function downloadSceneVideo(page, sceneNumber, cardSignature) {
   await page.waitForTimeout(500);
 }
 
+async function captureSignaturesForDownloadPlan(page, downloadPlan, batchLabel) {
+  if (!downloadPlan.length) return [];
+  const maxIndex = Math.max(...downloadPlan.map((entry) => entry.cardIndex));
+  const state = await readCardStatesFast(page, Math.max(maxIndex + 8, 20));
+  return downloadPlan.map((entry) => {
+    const card = state.cards.find((c) => c.index === entry.cardIndex);
+    if (!card?.sig) {
+      throw new Error(
+        `[Scene ${entry.sceneNumber}] Could not capture card signature for card[${entry.cardIndex}] in batch ${batchLabel}`
+      );
+    }
+    return { ...entry, cardSignature: card.sig };
+  });
+}
+
 function failedScenesLogPath() {
   const folderName = path.basename(CONFIG.outputDirPath);
   return path.resolve(CONFIG.outputDirPath, `${folderName}-failed-scenes.log`);
@@ -2003,10 +2018,17 @@ async function processSingleScene(page, sceneNumber, scenePrompts, imageMap) {
       throw new Error(readyCard.reason);
     }
 
-    await downloadSceneVideoByIndex(page, sceneNumber, readyCard.itemIndex);
-    console.log(
-      `[Scene ${sceneNumber}] Downloaded from creations card[${readyCard.itemIndex}]`
-    );
+    if (readyCard.sig) {
+      await downloadSceneVideo(page, sceneNumber, readyCard.sig);
+      console.log(
+        `[Scene ${sceneNumber}] Downloaded by signature (initial card[${readyCard.itemIndex}])`
+      );
+    } else {
+      await downloadSceneVideoByIndex(page, sceneNumber, readyCard.itemIndex);
+      console.log(
+        `[Scene ${sceneNumber}] Downloaded by index fallback from creations card[${readyCard.itemIndex}]`
+      );
+    }
     console.log(
       `[Scene ${sceneNumber}] Completed in ${formatDuration(Date.now() - sceneStartedAt)}`
     );
@@ -2039,7 +2061,7 @@ async function downloadBatchScenesBySubmitOrder(
 ) {
   const sortedPlan = [...downloadPlan].sort((a, b) => a.cardIndex - b.cardIndex);
 
-  for (const { sceneNumber, submitIndex, cardIndex } of sortedPlan) {
+  for (const { sceneNumber, submitIndex, cardIndex, cardSignature } of sortedPlan) {
     const hasDownload = await cardHasDownloadButton(page, cardIndex);
     if (!hasDownload) {
       throw new Error(
@@ -2050,7 +2072,17 @@ async function downloadBatchScenesBySubmitOrder(
     console.log(
       `[Scene ${sceneNumber}] Download mapping: submit #${submitIndex + 1}/${downloadPlan.length} -> card[${cardIndex}]`
     );
-    await downloadSceneVideoByIndex(page, sceneNumber, cardIndex);
+    if (cardSignature) {
+      await downloadSceneVideo(page, sceneNumber, cardSignature);
+      console.log(
+        `[Scene ${sceneNumber}] Downloaded by signature mapped from card[${cardIndex}]`
+      );
+    } else {
+      await downloadSceneVideoByIndex(page, sceneNumber, cardIndex);
+      console.log(
+        `[Scene ${sceneNumber}] Downloaded by index fallback from card[${cardIndex}]`
+      );
+    }
     const submitAt = sceneSubmitTimes?.get(sceneNumber);
     if (submitAt) {
       console.log(
@@ -2165,9 +2197,15 @@ async function processBatch(page, batchSceneNumbers, scenePrompts, imageMap) {
     pendingScenes.length
   );
 
-  await downloadBatchScenesBySubmitOrder(
+  const signaturePlan = await captureSignaturesForDownloadPlan(
     page,
     downloadPlan,
+    batchLabel
+  );
+
+  await downloadBatchScenesBySubmitOrder(
+    page,
+    signaturePlan,
     batchLabel,
     sceneSubmitTimes
   );
