@@ -28,7 +28,7 @@ const CONFIG = {
   maxWaitMs: Number(process.env.MAX_WAIT_MS || 30 * 60 * 1000),
   sceneTimeoutMs: Number(process.env.SCENE_TIMEOUT_MS || 20 * 60 * 1000),
   jobStartTimeoutMs: Number(process.env.JOB_START_TIMEOUT_MS || 10 * 60 * 1000),
-  minReadySec: Number(process.env.MIN_READY_SEC || 2),
+  minReadySec: Number(process.env.MIN_READY_SEC || 20),
   pollMs: Number(process.env.POLL_MS || 1500),
   skipExisting: process.env.SKIP_EXISTING !== "0",
   sceneRetries: Number(process.env.SCENE_RETRIES || 1),
@@ -41,6 +41,10 @@ const CONFIG = {
   skipOnTimeout: process.env.SKIP_ON_TIMEOUT !== "0",
   batchSize: Number(process.env.BATCH_SIZE || 2),
   batchSubmitDelayMs: Number(process.env.BATCH_SUBMIT_DELAY_MS || 5000),
+  batchCaptureTimeoutMs: Number(
+    process.env.BATCH_CAPTURE_TIMEOUT_MS || process.env.JOB_START_TIMEOUT_MS || 120000
+  ),
+  batchCapturePollMs: Number(process.env.BATCH_CAPTURE_POLL_MS || 1000),
   killStaleAutomationFirefox: process.env.KILL_STALE_AUTOMATION_FIREFOX === "1",
   selectors: {
     uploadInput: 'input.ant-upload-input[type="file"]',
@@ -77,6 +81,19 @@ function formatDuration(ms) {
     return `${minutes}m ${seconds}s`;
   }
   return `${seconds}s`;
+}
+
+function normalizeSvgPaths(pathsJoined) {
+  return String(pathsJoined).replace(/\s+/g, "").toLowerCase();
+}
+
+function isDownloadSvgPaths(pathsJoined) {
+  const normalized = normalizeSvgPaths(pathsJoined);
+  return (
+    normalized.includes("m102.5") &&
+    normalized.includes("8.75") &&
+    normalized.includes("13.125")
+  );
 }
 
 function parseScenesFromPromptFile(filePath) {
@@ -136,8 +153,28 @@ function parseImageMap(imagesDirPath, imageIndexPath) {
   return map;
 }
 
+function useScenePrefixInOutput() {
+  return process.env.OUTPUT_USE_SCENE_PREFIX !== "0";
+}
+
 function sceneOutputFilePath(sceneNumber) {
-  return path.resolve(CONFIG.outputDirPath, `scene_${sceneNumber}.mp4`);
+  const filename = useScenePrefixInOutput()
+    ? `scene_${sceneNumber}.mp4`
+    : `${sceneNumber}.mp4`;
+  return path.resolve(CONFIG.outputDirPath, filename);
+}
+
+function findExistingSceneOutputPath(sceneNumber) {
+  const candidates = useScenePrefixInOutput()
+    ? [`scene_${sceneNumber}.mp4`, `${sceneNumber}.mp4`]
+    : [`${sceneNumber}.mp4`, `scene_${sceneNumber}.mp4`];
+  for (const filename of candidates) {
+    const absPath = path.resolve(CONFIG.outputDirPath, filename);
+    if (fs.existsSync(absPath)) {
+      return absPath;
+    }
+  }
+  return "";
 }
 
 function expectedImageNames(sceneNumber) {
@@ -865,9 +902,11 @@ async function getBatchTaskState(page, baselineSigs) {
             const paths = Array.from(btn.querySelectorAll("svg path"))
               .map((p) => p.getAttribute("d") || "")
               .join(" ");
+            const normalized = paths.replace(/\s+/g, "").toLowerCase();
             return (
-              paths.includes("M10 2.5v8.75") &&
-              paths.includes("13.125 8.125 10 11.25 6.875 8.125")
+              normalized.includes("m102.5") &&
+              normalized.includes("8.75") &&
+              normalized.includes("13.125")
             );
           });
 
@@ -967,6 +1006,48 @@ function isBatchChangedCard(card, batchBaseline) {
   return Boolean(card.sig && (!baseSig || baseSig !== card.sig));
 }
 
+function findBatchCaptureCandidates(
+  state,
+  batchBaseline,
+  usedIndices,
+  insertMode,
+  batchSize
+) {
+  const inExpectedZone = (card) =>
+    insertMode === "append" ? card.index >= batchBaseline.count : card.index < batchSize;
+
+  const filteredCards = state.cards.filter(inExpectedZone);
+  let candidates = filteredCards.filter(
+    (c) => c.generating && !usedIndices.has(c.index) && isBatchChangedCard(c, batchBaseline)
+  );
+  if (!candidates.length) {
+    candidates = filteredCards.filter((c) => c.generating && !usedIndices.has(c.index));
+  }
+  if (!candidates.length) {
+    candidates = filteredCards.filter(
+      (c) => !usedIndices.has(c.index) && isBatchChangedCard(c, batchBaseline)
+    );
+  }
+  return candidates;
+}
+
+function pickCaptureCandidateIndex(candidates, insertMode) {
+  if (!candidates.length) return undefined;
+  if (insertMode === "append") {
+    candidates.sort((a, b) => b.index - a.index);
+  } else {
+    candidates.sort((a, b) => a.index - b.index);
+  }
+  return candidates[0].index;
+}
+
+async function isBatchSlotReady(page, card, batchBaseline) {
+  if (!card) return false;
+  if (card.generating) return true;
+  if (isBatchChangedCard(card, batchBaseline)) return true;
+  return cardHasDownloadButton(page, card.index);
+}
+
 async function refreshCapturedSceneIndices(
   page,
   batchBaseline,
@@ -992,7 +1073,7 @@ async function refreshCapturedSceneIndices(
     const slots = highSlots.length >= count ? highSlots.slice(0, count) : batchCards.slice(-count);
     orderedIndices = slots.sort((a, b) => a.index - b.index).map((c) => c.index);
   } else {
-    const topSlots = batchCards.filter((c) => c.index < batchSize + count);
+    const topSlots = batchCards.filter((c) => c.index < batchSize);
     const slots = topSlots.length >= count ? topSlots.slice(0, count) : batchCards.slice(0, count);
     orderedIndices = [...slots].sort((a, b) => b.index - a.index).map((c) => c.index);
   }
@@ -1016,59 +1097,192 @@ async function captureBatchSceneIndex(
   sceneCardIndices,
   sceneNumber,
   insertMode,
-  batchSize
+  batchSize,
+  submitIndex
 ) {
-  await page.waitForTimeout(800);
-  if (sceneCardIndices.size > 0) {
-    await refreshCapturedSceneIndices(
-      page,
+  const timeoutMs = CONFIG.batchCaptureTimeoutMs;
+  const startedAt = Date.now();
+  let lastLog = "";
+  const expectedIndex = batchCardIndexForSubmitOrder(
+    submitIndex,
+    batchSize,
+    insertMode,
+    batchBaseline.count
+  );
+
+  while (Date.now() - startedAt < timeoutMs) {
+    if (sceneCardIndices.size > 0) {
+      await refreshCapturedSceneIndices(
+        page,
+        batchBaseline,
+        sceneCardIndices,
+        insertMode,
+        batchSize
+      );
+    }
+
+    const scanLimit = Math.max(batchBaseline.count + batchSize + 15, batchSize + 5);
+    const state = await readCardStatesFast(page, scanLimit);
+    const usedIndices = new Set([...sceneCardIndices.values()]);
+    const expectedCard = state.cards.find((c) => c.index === expectedIndex);
+
+    if (expectedCard && !usedIndices.has(expectedIndex)) {
+      if (await isBatchSlotReady(page, expectedCard, batchBaseline)) {
+        sceneCardIndices.set(sceneNumber, expectedIndex);
+        console.log(
+          `[Scene ${sceneNumber}] Captured card[${expectedIndex}] for batch download (positional, +${Math.round(
+            (Date.now() - startedAt) / 1000
+          )}s)`
+        );
+        return;
+      }
+    }
+
+    const candidates = findBatchCaptureCandidates(
+      state,
       batchBaseline,
-      sceneCardIndices,
+      usedIndices,
       insertMode,
       batchSize
     );
+    const candidateIndex = pickCaptureCandidateIndex([...candidates], insertMode);
+    if (candidateIndex !== undefined) {
+      sceneCardIndices.set(sceneNumber, candidateIndex);
+      console.log(
+        `[Scene ${sceneNumber}] Captured card[${candidateIndex}] for batch download (+${Math.round(
+          (Date.now() - startedAt) / 1000
+        )}s)`
+      );
+      return;
+    }
+
+    // Positional fallback is allowed only when the expected slot is not already
+    // claimed by another scene in this batch.
+    if (
+      expectedCard &&
+      !usedIndices.has(expectedIndex) &&
+      (await isBatchSlotReady(page, expectedCard, batchBaseline))
+    ) {
+      sceneCardIndices.set(sceneNumber, expectedIndex);
+      console.log(
+        `[Scene ${sceneNumber}] Captured card[${expectedIndex}] for batch download (positional reuse, +${Math.round(
+          (Date.now() - startedAt) / 1000
+        )}s)`
+      );
+      return;
+    }
+
+    const elapsedSec = Math.round((Date.now() - startedAt) / 1000);
+    const log = `waiting for batch slot (submit ${submitIndex + 1}/${batchSize}, expected card[${expectedIndex}], generating/changed/download, +${elapsedSec}s)`;
+    if (log !== lastLog) {
+      console.log(`[Scene ${sceneNumber}] ${log}`);
+      lastLog = log;
+    }
+
+    await page.waitForTimeout(CONFIG.batchCapturePollMs);
   }
 
-  const scanLimit = Math.max(batchBaseline.count + batchSize + 15, batchSize + 5);
-  const state = await readCardStatesFast(page, scanLimit);
-  const usedIndices = new Set([...sceneCardIndices.values()]);
-
-  let candidates = state.cards.filter(
-    (c) => c.generating && !usedIndices.has(c.index) && isBatchChangedCard(c, batchBaseline)
+  throw new Error(
+    `[Scene ${sceneNumber}] Could not capture creations card index after submit (timed out after ${Math.round(
+      timeoutMs / 1000
+    )}s)`
   );
-  if (!candidates.length) {
-    candidates = state.cards.filter((c) => c.generating && !usedIndices.has(c.index));
-  }
-  if (!candidates.length) {
-    candidates = state.cards.filter(
-      (c) => !usedIndices.has(c.index) && isBatchChangedCard(c, batchBaseline)
-    );
-  }
-  if (!candidates.length) {
-    throw new Error(
-      `[Scene ${sceneNumber}] Could not capture creations card index after submit`
-    );
-  }
-
-  if (insertMode === "append") {
-    candidates.sort((a, b) => b.index - a.index);
-  } else {
-    candidates.sort((a, b) => a.index - b.index);
-  }
-
-  const index = candidates[0].index;
-  sceneCardIndices.set(sceneNumber, index);
-  console.log(`[Scene ${sceneNumber}] Captured card[${index}] for batch download`);
 }
 
 function buildDownloadPlanFromCapturedIndices(pendingScenes, sceneCardIndices) {
-  return pendingScenes.map((sceneNumber, submitIndex) => {
+  const plan = pendingScenes.map((sceneNumber, submitIndex) => {
     const cardIndex = sceneCardIndices.get(sceneNumber);
     if (cardIndex === undefined) {
       throw new Error(`[Scene ${sceneNumber}] No captured card index for download`);
     }
     return { sceneNumber, submitIndex, cardIndex };
   });
+
+  const unique = new Set(plan.map((entry) => entry.cardIndex));
+  if (unique.size !== plan.length) {
+    const mapping = plan
+      .map((entry) => `${entry.sceneNumber}->card[${entry.cardIndex}]`)
+      .join(", ");
+    throw new Error(
+      `Duplicate batch card mapping detected; waiting for clearer slot assignment before download (${mapping})`
+    );
+  }
+  return plan;
+}
+
+async function getCardMediaPreview(page, itemIndex) {
+  const item = page.locator(CONFIG.selectors.taskItem).nth(itemIndex);
+  return item
+    .evaluate((node) => {
+      const media = Array.from(node.querySelectorAll("video, img, source"))
+        .map((n) => n.currentSrc || n.src || "")
+        .find(Boolean);
+      if (!media) return "no-media";
+      try {
+        const url = new URL(media, window.location.href);
+        return url.pathname.split("/").pop() || media.slice(-48);
+      } catch {
+        return media.slice(-48);
+      }
+    })
+    .catch(() => "unknown");
+}
+
+async function resolveReadyBatchDownloadPlan(
+  page,
+  batchBaseline,
+  pendingScenes,
+  insertMode
+) {
+  const batchSize = pendingScenes.length;
+  const scanLimit = Math.max(batchBaseline.count + batchSize + 15, batchSize + 5);
+  const state = await readCardStatesFast(page, scanLimit);
+
+  const isChangedSlot = (card) => {
+    const baseSig = batchBaseline.byIndex.get(card.index);
+    return Boolean(card.sig && (!baseSig || baseSig !== card.sig));
+  };
+
+  const candidates = [];
+  for (const card of state.cards) {
+    if (card.generating) continue;
+    if (!(isChangedSlot(card) || (await cardHasDownloadButton(page, card.index)))) continue;
+    if (!(await cardHasDownloadButton(page, card.index))) continue;
+    candidates.push(card);
+  }
+
+  if (candidates.length < batchSize) {
+    throw new Error(
+      `Expected ${batchSize} downloadable batch slot(s), found ${candidates.length} (indices: ${candidates
+        .map((card) => card.index)
+        .join(", ") || "none"})`
+    );
+  }
+
+  let slots;
+  if (insertMode === "append") {
+    const high = candidates
+      .filter((card) => card.index >= batchBaseline.count)
+      .sort((a, b) => a.index - b.index);
+    slots = (high.length >= batchSize ? high : candidates.sort((a, b) => a.index - b.index)).slice(
+      0,
+      batchSize
+    );
+  } else {
+    const top = candidates
+      .filter((card) => card.index < batchBaseline.count + batchSize + 2)
+      .sort((a, b) => b.index - a.index);
+    slots = (top.length >= batchSize ? top : candidates.sort((a, b) => b.index - a.index)).slice(
+      0,
+      batchSize
+    );
+  }
+
+  return pendingScenes.map((sceneNumber, submitIndex) => ({
+    sceneNumber,
+    submitIndex,
+    cardIndex: slots[submitIndex].index,
+  }));
 }
 
 async function resolveBatchDownloadPlan(page, batchBaseline, pendingScenes) {
@@ -1144,6 +1358,45 @@ async function isCardGeneratingAt(page, itemIndex) {
     .catch(() => false);
 }
 
+async function waitForDownloadSettle(page, label) {
+  const settleMs = Math.max(0, CONFIG.minReadySec * 1000);
+  if (settleMs <= 0) return;
+  console.log(
+    `[Batch ${label}] Waiting ${Math.round(settleMs / 1000)}s after all slot(s) ready before download`
+  );
+  await page.waitForTimeout(settleMs);
+}
+
+async function probeBatchSlotStates(page, cardIndices) {
+  const slotStates = [];
+  for (const index of cardIndices) {
+    const generating = await isCardGeneratingAt(page, index);
+    const hasDownload = generating ? false : await cardHasDownloadButton(page, index);
+    slotStates.push({
+      index,
+      generating,
+      hasDownload,
+      ready: !generating && hasDownload,
+    });
+  }
+  return {
+    generating: slotStates.filter((slot) => slot.generating).length,
+    ready: slotStates.filter((slot) => slot.ready).length,
+    slotStates,
+  };
+}
+
+function formatBatchSlotStates(slotStates) {
+  return slotStates
+    .map((slot) => {
+      let state = "waiting";
+      if (slot.generating) state = "generating";
+      else if (slot.hasDownload) state = "ready";
+      return `card[${slot.index}]=${state}`;
+    })
+    .join(", ");
+}
+
 async function waitForBatchSlotIndices(page, cardIndices, batchLabel, batchSize = 1) {
   const expectedCount = cardIndices.length;
   const startedAt = Date.now();
@@ -1154,21 +1407,6 @@ async function waitForBatchSlotIndices(page, cardIndices, batchLabel, batchSize 
     CONFIG.sceneTimeoutMs * Math.max(1, batchSize)
   );
 
-  const probeSlots = async () => {
-    let generating = 0;
-    let ready = 0;
-    for (const index of cardIndices) {
-      if (await isCardGeneratingAt(page, index)) {
-        generating += 1;
-        continue;
-      }
-      if (await cardHasDownloadButton(page, index)) {
-        ready += 1;
-      }
-    }
-    return { generating, ready };
-  };
-
   while (true) {
     const elapsed = Date.now() - startedAt;
     if (elapsed > batchWaitMs) {
@@ -1177,10 +1415,11 @@ async function waitForBatchSlotIndices(page, cardIndices, batchLabel, batchSize 
       );
     }
 
-    const { generating, ready } = await probeSlots();
+    const { generating, ready, slotStates } = await probeBatchSlotStates(page, cardIndices);
     if (generating > 0) sawGenerating = true;
 
-    const log = `slots generating=${generating}/${expectedCount}, slots ready=${ready}/${expectedCount}, indices=[${cardIndices.join(", ")}]`;
+    const slotDetail = formatBatchSlotStates(slotStates);
+    const log = `slots generating=${generating}/${expectedCount}, slots ready=${ready}/${expectedCount}, indices=[${cardIndices.join(", ")}], ${slotDetail}`;
     if (log !== lastLog) {
       console.log(`[Batch ${batchLabel}] ${log}`);
       lastLog = log;
@@ -1189,7 +1428,21 @@ async function waitForBatchSlotIndices(page, cardIndices, batchLabel, batchSize 
     const allReady = generating === 0 && ready >= expectedCount;
     if (allReady && (sawGenerating || elapsed >= 5000)) {
       console.log(
-        `[Batch ${batchLabel}] All ${expectedCount} batch slot(s) ready for download`
+        `[Batch ${batchLabel}] All ${expectedCount} batch slot(s) ready (order does not matter; waiting settle before download)`
+      );
+      await waitForDownloadSettle(page, batchLabel);
+
+      const afterSettle = await probeBatchSlotStates(page, cardIndices);
+      if (afterSettle.ready < expectedCount) {
+        console.log(
+          `[Batch ${batchLabel}] After settle, only ${afterSettle.ready}/${expectedCount} slot(s) still ready (${formatBatchSlotStates(afterSettle.slotStates)}); continuing to wait`
+        );
+        lastLog = "";
+        continue;
+      }
+
+      console.log(
+        `[Batch ${batchLabel}] Post-settle check passed (${afterSettle.ready}/${expectedCount} ready); starting download`
       );
       return;
     }
@@ -1224,9 +1477,11 @@ async function clickDownloadForSignature(page, signature) {
         const paths = Array.from(btn.querySelectorAll("svg path"))
           .map((p) => p.getAttribute("d") || "")
           .join(" ");
+        const normalized = paths.replace(/\s+/g, "").toLowerCase();
         return (
-          paths.includes("M10 2.5v8.75") &&
-          paths.includes("13.125 8.125 10 11.25 6.875 8.125")
+          normalized.includes("m102.5") &&
+          normalized.includes("8.75") &&
+          normalized.includes("13.125")
         );
       });
       if (!downloadButton) return false;
@@ -1277,9 +1532,11 @@ async function getTopDownloadableCards(page, limit) {
           const paths = Array.from(btn.querySelectorAll("svg path"))
             .map((p) => p.getAttribute("d") || "")
             .join(" ");
+          const normalized = paths.replace(/\s+/g, "").toLowerCase();
           return (
-            paths.includes("M10 2.5v8.75") &&
-            paths.includes("13.125 8.125 10 11.25 6.875 8.125")
+            normalized.includes("m102.5") &&
+            normalized.includes("8.75") &&
+            normalized.includes("13.125")
           );
         });
 
@@ -1299,7 +1556,7 @@ async function getTopDownloadableCards(page, limit) {
 async function submitScene(page, sceneNumber, motionPrompt, imagePath) {
   console.log(`\n[Scene ${sceneNumber}] Start`);
   console.log(
-    `[Scene ${sceneNumber}] Image: ${path.basename(imagePath)} → output: scene_${sceneNumber}.mp4`
+    `[Scene ${sceneNumber}] Image: ${path.basename(imagePath)} → output: ${path.basename(sceneOutputFilePath(sceneNumber))}`
   );
   console.log(`[Scene ${sceneNumber}] Uploading image: ${imagePath}`);
   await uploadImage(page, imagePath);
@@ -1487,9 +1744,11 @@ async function cardHasDownloadButton(page, itemIndex) {
         const paths = Array.from(btn.querySelectorAll("svg path"))
           .map((p) => p.getAttribute("d") || "")
           .join(" ");
+        const normalized = paths.replace(/\s+/g, "").toLowerCase();
         return (
-          paths.includes("M10 2.5v8.75") &&
-          paths.includes("13.125 8.125 10 11.25 6.875 8.125")
+          normalized.includes("m102.5") &&
+          normalized.includes("8.75") &&
+          normalized.includes("13.125")
         );
       });
     })
@@ -1667,9 +1926,11 @@ async function getTopCardState(page, itemIndex = 0) {
           const paths = Array.from(btn.querySelectorAll("svg path"))
             .map((p) => p.getAttribute("d") || "")
             .join(" ");
+          const normalized = paths.replace(/\s+/g, "").toLowerCase();
           return (
-            paths.includes("M10 2.5v8.75") &&
-            paths.includes("13.125 8.125 10 11.25 6.875 8.125")
+            normalized.includes("m102.5") &&
+            normalized.includes("8.75") &&
+            normalized.includes("13.125")
           );
         });
 
@@ -1904,9 +2165,11 @@ async function downloadSceneVideoByIndex(page, sceneNumber, itemIndex) {
         const paths = Array.from(btn.querySelectorAll("svg path"))
           .map((p) => p.getAttribute("d") || "")
           .join(" ");
+        const normalized = paths.replace(/\s+/g, "").toLowerCase();
         return (
-          paths.includes("M10 2.5v8.75") &&
-          paths.includes("13.125 8.125 10 11.25 6.875 8.125")
+          normalized.includes("m102.5") &&
+          normalized.includes("8.75") &&
+          normalized.includes("13.125")
         );
       });
       if (!downloadButton) return false;
@@ -1969,11 +2232,44 @@ function appendFailedScene(sceneNumber, reason) {
   return logPath;
 }
 
+function sceneTimingsLogPath() {
+  const folderName = path.basename(CONFIG.outputDirPath);
+  return path.resolve(CONFIG.outputDirPath, `${folderName}-scene-timings.log`);
+}
+
+function appendSceneTimings(sceneNumbers, durationMs, status) {
+  const logPath = sceneTimingsLogPath();
+  const duration = formatDuration(durationMs);
+  const timestamp = new Date().toISOString();
+  for (const sceneNumber of sceneNumbers) {
+    const line = `[${timestamp}] Scene ${sceneNumber}: ${duration} (${status})\n`;
+    fs.appendFileSync(logPath, line, "utf8");
+  }
+  return logPath;
+}
+
+function writeTimingSummary(batchTimings, runStartedAt) {
+  const logPath = sceneTimingsLogPath();
+  const lines = [
+    "",
+    `[${new Date().toISOString()}] --- Run timing summary ---`,
+    `Total execution: ${formatDuration(Date.now() - runStartedAt)}`,
+  ];
+  for (const timing of batchTimings) {
+    lines.push(
+      `  Scene(s) ${timing.scenes.join(", ")}: ${formatDuration(timing.durationMs)} (${timing.status})`
+    );
+  }
+  lines.push("");
+  fs.appendFileSync(logPath, `${lines.join("\n")}\n`, "utf8");
+  return logPath;
+}
+
 async function processSingleScene(page, sceneNumber, scenePrompts, imageMap) {
   const sceneStartedAt = Date.now();
-  const outPath = sceneOutputFilePath(sceneNumber);
-  if (CONFIG.skipExisting && fs.existsSync(outPath)) {
-    console.log(`[Scene ${sceneNumber}] Skipped: already exists (${outPath})`);
+  const existingPath = findExistingSceneOutputPath(sceneNumber);
+  if (CONFIG.skipExisting && existingPath) {
+    console.log(`[Scene ${sceneNumber}] Skipped: already exists (${existingPath})`);
     return { status: "skipped-existing" };
   }
 
@@ -2018,6 +2314,8 @@ async function processSingleScene(page, sceneNumber, scenePrompts, imageMap) {
       throw new Error(readyCard.reason);
     }
 
+    await waitForDownloadSettle(page, String(sceneNumber));
+
     if (readyCard.sig) {
       await downloadSceneVideo(page, sceneNumber, readyCard.sig);
       console.log(
@@ -2059,9 +2357,12 @@ async function downloadBatchScenesBySubmitOrder(
   batchLabel,
   sceneSubmitTimes
 ) {
-  const sortedPlan = [...downloadPlan].sort((a, b) => a.cardIndex - b.cardIndex);
+  // Use submit-time captured mapping, then download high-to-low index.
+  // This avoids index shift issues where card[0] click changes subsequent slots.
+  const sortedPlan = [...downloadPlan].sort((a, b) => b.cardIndex - a.cardIndex);
 
-  for (const { sceneNumber, submitIndex, cardIndex, cardSignature } of sortedPlan) {
+  for (let i = 0; i < sortedPlan.length; i += 1) {
+    const { sceneNumber, submitIndex, cardIndex } = sortedPlan[i];
     const hasDownload = await cardHasDownloadButton(page, cardIndex);
     if (!hasDownload) {
       throw new Error(
@@ -2069,25 +2370,27 @@ async function downloadBatchScenesBySubmitOrder(
       );
     }
 
+    const cardPreview = await getCardMediaPreview(page, cardIndex);
     console.log(
-      `[Scene ${sceneNumber}] Download mapping: submit #${submitIndex + 1}/${downloadPlan.length} -> card[${cardIndex}]`
+      `[Scene ${sceneNumber}] Download mapping: submit #${submitIndex + 1}/${downloadPlan.length} -> card[${cardIndex}] preview=${cardPreview}`
     );
-    if (cardSignature) {
-      await downloadSceneVideo(page, sceneNumber, cardSignature);
-      console.log(
-        `[Scene ${sceneNumber}] Downloaded by signature mapped from card[${cardIndex}]`
-      );
-    } else {
-      await downloadSceneVideoByIndex(page, sceneNumber, cardIndex);
-      console.log(
-        `[Scene ${sceneNumber}] Downloaded by index fallback from card[${cardIndex}]`
-      );
-    }
+
+    await downloadSceneVideoByIndex(page, sceneNumber, cardIndex);
+    console.log(`[Scene ${sceneNumber}] Downloaded from card[${cardIndex}]`);
+
     const submitAt = sceneSubmitTimes?.get(sceneNumber);
     if (submitAt) {
       console.log(
         `[Scene ${sceneNumber}] Completed in ${formatDuration(Date.now() - submitAt)}`
       );
+    }
+
+    if (i < sortedPlan.length - 1) {
+      const remaining = sortedPlan.length - i - 1;
+      console.log(
+        `[Batch ${batchLabel}] Waiting for list to settle before next download (${remaining} remaining)`
+      );
+      await page.waitForTimeout(1500);
     }
   }
 }
@@ -2096,9 +2399,9 @@ async function processBatch(page, batchSceneNumbers, scenePrompts, imageMap) {
   const batchStartedAt = Date.now();
   const pendingScenes = [];
   for (const sceneNumber of batchSceneNumbers) {
-    const outPath = sceneOutputFilePath(sceneNumber);
-    if (CONFIG.skipExisting && fs.existsSync(outPath)) {
-      console.log(`[Scene ${sceneNumber}] Skipped: already exists (${outPath})`);
+    const existingPath = findExistingSceneOutputPath(sceneNumber);
+    if (CONFIG.skipExisting && existingPath) {
+      console.log(`[Scene ${sceneNumber}] Skipped: already exists (${existingPath})`);
       continue;
     }
     pendingScenes.push(sceneNumber);
@@ -2158,7 +2461,8 @@ async function processBatch(page, batchSceneNumbers, scenePrompts, imageMap) {
       sceneCardIndices,
       sceneNumber,
       insertMode,
-      pendingScenes.length
+      pendingScenes.length,
+      i
     );
     if (i < pendingScenes.length - 1) {
       console.log(
@@ -2197,15 +2501,12 @@ async function processBatch(page, batchSceneNumbers, scenePrompts, imageMap) {
     pendingScenes.length
   );
 
-  const signaturePlan = await captureSignaturesForDownloadPlan(
-    page,
-    downloadPlan,
-    batchLabel
+  console.log(
+    `[Batch ${batchLabel}] Downloading with stable captured slot mapping (high-to-low)`
   );
-
   await downloadBatchScenesBySubmitOrder(
     page,
-    signaturePlan,
+    downloadPlan,
     batchLabel,
     sceneSubmitTimes
   );
@@ -2363,7 +2664,7 @@ async function main() {
   console.log(
     `Batch mode: ${Math.max(1, CONFIG.batchSize)} scene(s) per batch, ${Math.round(
       CONFIG.batchSubmitDelayMs / 1000
-    )}s between submits`
+    )}s between submits, ${Math.round(CONFIG.batchCaptureTimeoutMs / 1000)}s card-capture timeout, ${CONFIG.minReadySec}s post-ready settle before download`
   );
 
   if (CONFIG.dryRun) {
@@ -2472,6 +2773,11 @@ async function main() {
           durationMs: result?.durationMs || 0,
           status: result?.status || "unknown",
         });
+        appendSceneTimings(
+          batchSceneNumbers,
+          result?.durationMs || 0,
+          result?.status || "unknown"
+        );
         if (result?.status === "skipped-failed") {
           skippedScenes.push(...batchSceneNumbers);
           if (result.reason === "browser closed") {
@@ -2511,6 +2817,8 @@ async function main() {
       );
     }
     console.log(`  Total execution time: ${formatDuration(Date.now() - runStartedAt)}`);
+    const timingLogPath = writeTimingSummary(batchTimings, runStartedAt);
+    console.log(`Scene timings log: ${timingLogPath}`);
 
     if (stoppedEarly) {
       console.log("\nRun stopped early (browser closed or interrupted).");
