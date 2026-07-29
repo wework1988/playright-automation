@@ -40,6 +40,7 @@ const CONFIG = {
   continueOnError: process.env.CONTINUE_ON_ERROR !== "0",
   skipOnTimeout: process.env.SKIP_ON_TIMEOUT !== "0",
   batchSize: Number(process.env.BATCH_SIZE || 2),
+  strictSequential: process.env.STRICT_SEQUENTIAL === "1",
   batchSubmitDelayMs: Number(process.env.BATCH_SUBMIT_DELAY_MS || 5000),
   batchCaptureTimeoutMs: Number(
     process.env.BATCH_CAPTURE_TIMEOUT_MS || process.env.JOB_START_TIMEOUT_MS || 120000
@@ -1187,6 +1188,26 @@ async function captureBatchSceneIndex(
       timeoutMs / 1000
     )}s)`
   );
+}
+
+function validateBatchDownloadPlan(downloadPlan, batchSize, insertMode) {
+  if (insertMode === "prepend") {
+    for (const entry of downloadPlan) {
+      if (entry.cardIndex >= batchSize) {
+        throw new Error(
+          `[Scene ${entry.sceneNumber}] Invalid prepend slot card[${entry.cardIndex}] (expected top ${batchSize} slot(s) only)`
+        );
+      }
+    }
+  }
+
+  const unique = new Set(downloadPlan.map((entry) => entry.cardIndex));
+  if (unique.size !== downloadPlan.length) {
+    const mapping = downloadPlan
+      .map((entry) => `${entry.sceneNumber}->card[${entry.cardIndex}]`)
+      .join(", ");
+    throw new Error(`Duplicate batch card mapping detected (${mapping})`);
+  }
 }
 
 function buildDownloadPlanFromCapturedIndices(pendingScenes, sceneCardIndices) {
@@ -2411,19 +2432,38 @@ async function processBatch(page, batchSceneNumbers, scenePrompts, imageMap) {
     return { status: "skipped-existing", durationMs: Date.now() - batchStartedAt };
   }
 
-  if (pendingScenes.length === 1) {
+  if (pendingScenes.length === 1 || CONFIG.strictSequential) {
+    const batchLabel =
+      pendingScenes.length === 1
+        ? String(pendingScenes[0])
+        : `${pendingScenes[0]}-${pendingScenes[pendingScenes.length - 1]}`;
+    if (pendingScenes.length > 1) {
+      console.log(`\n[Batch ${batchLabel}] Strict sequential mode enabled`);
+    }
+    let batchStatus = "saved";
     const result = await processSingleScene(
       page,
       pendingScenes[0],
       scenePrompts,
       imageMap
     );
+    if (pendingScenes.length > 1 && result?.status === "skipped-failed") {
+      batchStatus = "skipped-failed";
+    }
+    for (let i = 1; i < pendingScenes.length; i += 1) {
+      const sceneNumber = pendingScenes[i];
+      const sceneResult = await processSingleScene(page, sceneNumber, scenePrompts, imageMap);
+      if (sceneResult?.status === "skipped-failed") {
+        batchStatus = "skipped-failed";
+      } else if (sceneResult?.status && sceneResult.status !== "saved") {
+        batchStatus = sceneResult.status;
+      }
+    }
     const durationMs = Date.now() - batchStartedAt;
-    const batchLabel = String(pendingScenes[0]);
     console.log(
       `[Batch ${batchLabel}] Completed in ${formatDuration(durationMs)}`
     );
-    return { ...result, durationMs };
+    return { status: pendingScenes.length === 1 ? result?.status || "unknown" : batchStatus, durationMs };
   }
 
   const batchLabel = `${pendingScenes[0]}-${pendingScenes[pendingScenes.length - 1]}`;
@@ -2435,7 +2475,6 @@ async function processBatch(page, batchSceneNumbers, scenePrompts, imageMap) {
     `[Batch ${batchLabel}] Creations list baseline: ${batchBaseline.count} item(s)`
   );
   const sceneSubmitTimes = new Map();
-  const sceneCardIndices = new Map();
   let insertMode = "prepend";
 
   for (let i = 0; i < pendingScenes.length; i += 1) {
@@ -2455,15 +2494,6 @@ async function processBatch(page, batchSceneNumbers, scenePrompts, imageMap) {
       );
       console.log(`[Batch ${batchLabel}] Insert mode: ${insertMode}`);
     }
-    await captureBatchSceneIndex(
-      page,
-      batchBaseline,
-      sceneCardIndices,
-      sceneNumber,
-      insertMode,
-      pendingScenes.length,
-      i
-    );
     if (i < pendingScenes.length - 1) {
       console.log(
         `[Batch ${batchLabel}] Waiting ${Math.round(
@@ -2474,23 +2504,18 @@ async function processBatch(page, batchSceneNumbers, scenePrompts, imageMap) {
     }
   }
 
-  await refreshCapturedSceneIndices(
-    page,
-    batchBaseline,
-    sceneCardIndices,
-    insertMode,
-    pendingScenes.length
-  );
-  const downloadPlan = buildDownloadPlanFromCapturedIndices(
+  const downloadPlan = buildBatchDownloadPlan(
     pendingScenes,
-    sceneCardIndices
+    insertMode,
+    batchBaseline.count
   );
+  validateBatchDownloadPlan(downloadPlan, pendingScenes.length, insertMode);
 
   console.log(
     `[Batch ${batchLabel}] Waiting for ${pendingScenes.length} generation(s) to complete`
   );
   console.log(
-    `[Batch ${batchLabel}] Download plan (${insertMode}, captured at submit): ${downloadPlan
+    `[Batch ${batchLabel}] Download plan (${insertMode}, fixed slots): ${downloadPlan
       .map(({ sceneNumber, cardIndex }) => `${sceneNumber}->card[${cardIndex}]`)
       .join(", ")}`
   );
@@ -2666,6 +2691,15 @@ async function main() {
       CONFIG.batchSubmitDelayMs / 1000
     )}s between submits, ${Math.round(CONFIG.batchCaptureTimeoutMs / 1000)}s card-capture timeout, ${CONFIG.minReadySec}s post-ready settle before download`
   );
+  if (CONFIG.strictSequential) {
+    console.log(
+      "Strict sequential flow enabled (STRICT_SEQUENTIAL=1): submit one scene, wait for download, then next."
+    );
+  } else if (CONFIG.batchSize > 1) {
+    console.log(
+      `Batch flow: submit up to ${CONFIG.batchSize} scene(s), wait for all download icons, download, then next batch.`
+    );
+  }
 
   if (CONFIG.dryRun) {
     console.log("DRY RUN MODE: Browser launch skipped.");
